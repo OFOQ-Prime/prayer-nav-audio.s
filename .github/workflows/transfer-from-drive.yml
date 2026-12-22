@@ -1,0 +1,205 @@
+name: Transfer Quran Audio from Google Drive to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      reciter_slug:
+        description: 'Reciter slug (used as Release tag)'
+        required: true
+        type: string
+      reciter_name:
+        description: 'Reciter Arabic name'
+        required: true
+        type: string
+      surah_id:
+        description: 'Surah number (1..114)'
+        required: true
+        type: string
+      surah_name:
+        description: 'Surah Arabic name'
+        required: false
+        default: ''
+        type: string
+      parts_json:
+        description: 'JSON array of parts: [{part_index, title, drive_file_id, filename}]'
+        required: true
+        type: string
+      run_token:
+        description: 'Correlation token from Reciter Studio'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Transfer MP3 files directly from Google Drive to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
+          GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
+          GOOGLE_DRIVE_API_KEY: ${{ secrets.GOOGLE_DRIVE_API_KEY }}
+          RECITER_SLUG: ${{ github.event.inputs.reciter_slug }}
+          RECITER_NAME: ${{ github.event.inputs.reciter_name }}
+          SURAH_ID: ${{ github.event.inputs.surah_id }}
+          SURAH_NAME: ${{ github.event.inputs.surah_name }}
+          PARTS_JSON: ${{ github.event.inputs.parts_json }}
+          RUN_TOKEN: ${{ github.event.inputs.run_token }}
+        run: |
+          node << 'EOF'
+          const repo = process.env.REPO;
+          const ghToken = process.env.GH_TOKEN;
+          const reciterSlug = String(process.env.RECITER_SLUG || 'reciter')
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'reciter';
+          const reciterName = String(process.env.RECITER_NAME || reciterSlug).trim();
+          const surahId = Number.parseInt(String(process.env.SURAH_ID || '1'), 10) || 1;
+          const surahName = String(process.env.SURAH_NAME || `سورة ${surahId}`).trim();
+          const parts = JSON.parse(process.env.PARTS_JSON || '[]');
+          const totalParts = parts.length;
+
+          if (!Array.isArray(parts) || parts.length === 0) {
+            throw new Error('parts_json is empty');
+          }
+
+          async function getDriveAuth() {
+            const clientId = (process.env.GOOGLE_OAUTH_CLIENT_ID || '').trim();
+            const clientSecret = (process.env.GOOGLE_OAUTH_CLIENT_SECRET || '').trim();
+            const refreshToken = (process.env.GOOGLE_DRIVE_REFRESH_TOKEN || '').trim();
+            if (clientId && clientSecret && refreshToken) {
+              const body = new URLSearchParams({
+                client_id: clientId,
+                client_secret: clientSecret,
+                refresh_token: refreshToken,
+                grant_type: 'refresh_token',
+              });
+              const resp = await fetch('https://oauth2.googleapis.com/token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: body.toString(),
+              });
+              const data = await resp.json();
+              if (!resp.ok || !data.access_token) {
+                throw new Error(`Google OAuth token refresh failed: ${JSON.stringify(data)}`);
+              }
+              return { type: 'bearer', value: data.access_token };
+            }
+            const apiKey = (process.env.GOOGLE_DRIVE_API_KEY || '').trim();
+            if (apiKey) return { type: 'apikey', value: apiKey };
+            throw new Error('Missing Google Drive secrets (GOOGLE_OAUTH_CLIENT_ID / SECRET / GOOGLE_DRIVE_REFRESH_TOKEN or GOOGLE_DRIVE_API_KEY)');
+          }
+
+          async function ghFetch(apiPath, opts = {}) {
+            const resp = await fetch(`https://api.github.com${apiPath}`, {
+              method: opts.method || 'GET',
+              headers: {
+                Authorization: `Bearer ${ghToken}`,
+                Accept: 'application/vnd.github+json',
+                'X-GitHub-Api-Version': '2022-11-28',
+                'User-Agent': 'PrayerNav-CloudTransfer/2.0 (OFOQ Prime)',
+                ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+              },
+              body: opts.body ? JSON.stringify(opts.body) : undefined,
+            });
+            const text = await resp.text().catch(() => '');
+            let data = null;
+            try { data = text ? JSON.parse(text) : null; } catch {}
+            return { ok: resp.ok, status: resp.status, data, text };
+          }
+
+          async function ensureRelease() {
+            const existing = await ghFetch(`/repos/${repo}/releases/tags/${encodeURIComponent(reciterSlug)}`);
+            if (existing.ok && existing.data?.id) return existing.data;
+            const created = await ghFetch(`/repos/${repo}/releases`, {
+              method: 'POST',
+              body: {
+                tag_name: reciterSlug,
+                name: `تلاوات ${reciterName} — براير ناف`,
+                body: `مستودع صوتيات القرآن الكريم بصوت ${reciterName}.\n\nتطوير: OFOQ Prime — Prayer Nav.`,
+                draft: false,
+                prerelease: false,
+              },
+            });
+            if (!created.ok || !created.data?.id) {
+              throw new Error(`Failed to create release: ${created.status} ${created.text}`);
+            }
+            return created.data;
+          }
+
+          async function run() {
+            const driveAuth = await getDriveAuth();
+            const release = await ensureRelease();
+            const surahPad = String(surahId).padStart(3, '0');
+            const uploadBase = String(
+              release.upload_url || `https://uploads.github.com/repos/${repo}/releases/${release.id}/assets`
+            ).replace(/\{[^}]*\}/g, '');
+
+            for (const part of parts) {
+              const partIndex = Number(part.part_index) || 1;
+              const partPad = String(partIndex).padStart(2, '0');
+              const extMatch = String(part.filename || 'audio.mp3').match(/\.(mp3|m4a|wav|ogg|aac|flac)$/i);
+              const ext = extMatch ? extMatch[1].toLowerCase() : 'mp3';
+              const remoteFilename = totalParts > 1
+                ? `surah_${surahPad}_part_${partPad}.${ext}`
+                : `surah_${surahPad}.${ext}`;
+              const partTitle = String(part.title || `الجزء ${partIndex}`).trim();
+              const arabicLabel = totalParts > 1
+                ? `سورة ${surahName} — ${partTitle} (${reciterName})`
+                : `سورة ${surahName} (${reciterName})`;
+
+              console.log(`Downloading ${part.filename} (${part.drive_file_id}) from Google Drive...`);
+              const driveUrl = new URL(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(part.drive_file_id)}`);
+              driveUrl.searchParams.set('alt', 'media');
+              driveUrl.searchParams.set('supportsAllDrives', 'true');
+              const driveHeaders = {};
+              if (driveAuth.type === 'bearer') driveHeaders.Authorization = `Bearer ${driveAuth.value}`;
+              else driveUrl.searchParams.set('key', driveAuth.value);
+
+              const dlResp = await fetch(driveUrl.toString(), { headers: driveHeaders });
+              if (!dlResp.ok) {
+                throw new Error(`Google Drive download failed for ${part.filename}: HTTP ${dlResp.status}`);
+              }
+              const buf = Buffer.from(await dlResp.arrayBuffer());
+              const contentType = dlResp.headers.get('content-type') || 'audio/mpeg';
+              console.log(`Downloaded ${(buf.length / 1024 / 1024).toFixed(2)} MB. Uploading as ${remoteFilename}...`);
+
+              // Delete existing asset if replacing
+              const existingAsset = (release.assets || []).find((a) => a.name === remoteFilename);
+              if (existingAsset?.id) {
+                await ghFetch(`/repos/${repo}/releases/assets/${existingAsset.id}`, { method: 'DELETE' });
+              }
+
+              const uploadUrl = `${uploadBase}?name=${encodeURIComponent(remoteFilename)}&label=${encodeURIComponent(arabicLabel)}`;
+              const upResp = await fetch(uploadUrl, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${ghToken}`,
+                  Accept: 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'PrayerNav-CloudTransfer/2.0 (OFOQ Prime)',
+                  'Content-Type': contentType,
+                  'Content-Length': String(buf.length),
+                },
+                body: buf,
+              });
+              const upData = await upResp.json().catch(() => null);
+              if (!upResp.ok || !upData?.browser_download_url) {
+                throw new Error(`GitHub Release upload failed for ${remoteFilename}: HTTP ${upResp.status} ${JSON.stringify(upData)}`);
+              }
+              console.log(`Uploaded -> ${upData.browser_download_url}`);
+            }
+            console.log(`ALL_DONE run_token=${process.env.RUN_TOKEN || ''}`);
+          }
+
+          run().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
